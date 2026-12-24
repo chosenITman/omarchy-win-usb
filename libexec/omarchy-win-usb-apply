@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# Privileged half of omarchy-win-usb. One invocation updates the conf,
+# the Windows compose file, and the udev rules.
+set -euo pipefail
+
+export PATH="/usr/bin:/usr/sbin:/bin:/sbin"
+
+COMPOSE="/var/lib/omarchy/windows/docker-compose.yml"
+CONF="/etc/omarchy/windows-usb.conf"
+BACKUP_DIR="/var/lib/omarchy/windows/backups"
+RULES="/etc/udev/rules.d/99-omarchy-windows-usb.rules"
+PY="/usr/local/libexec/omarchy-win-usb-compose.py"
+HOTPLUG="/usr/local/bin/omarchy-windows-usb-hotplug"
+CONTAINER="omarchy-windows"
+
+die() {
+  echo "omarchy-win-usb-apply: $*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+Usage: omarchy-win-usb-apply add VID PID ehci|xhci ID DESCRIPTION [--restart yes|no]
+       omarchy-win-usb-apply remove VID PID [--restart yes|no]
+       omarchy-win-usb-apply sync [--restart yes|no]
+       omarchy-win-usb-apply --sync-only
+EOF
+}
+
+[[ ${EUID:-$(id -u)} -eq 0 ]] || die "must run as root (pkexec or sudo)"
+[[ -x $PY ]] || die "missing $PY"
+
+command=""
+restart="no"
+vid="" pid="" mode="" ident="" description=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    add|remove|sync)
+      [[ -z $command ]] || die "one command only"
+      command="$1"
+      shift
+      ;;
+    --sync-only)
+      [[ -z $command ]] || die "one command only"
+      command="sync-only"
+      shift
+      ;;
+    --restart)
+      [[ ${2:-} == yes || ${2:-} == no ]] || die "--restart needs yes or no"
+      restart="$2"
+      shift 2
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    *)
+      if [[ $command == add && -z $vid ]]; then
+        vid="$1"
+      elif [[ $command == add && -z $pid ]]; then
+        pid="$1"
+      elif [[ $command == add && -z $mode ]]; then
+        mode="$1"
+      elif [[ $command == add && -z $ident ]]; then
+        ident="$1"
+      elif [[ $command == add && -z $description ]]; then
+        description="$1"
+      elif [[ $command == remove && -z $vid ]]; then
+        vid="$1"
+      elif [[ $command == remove && -z $pid ]]; then
+        pid="$1"
+      else
+        die "unexpected argument: $1"
+      fi
+      shift
+      ;;
+  esac
+done
+
+[[ -n $command ]] || { usage >&2; exit 2; }
+if [[ $command == add ]]; then
+  [[ -n $vid && -n $pid && -n $mode && -n $ident && -n $description ]] || die "add needs VID PID MODE ID DESCRIPTION"
+fi
+if [[ $command == remove ]]; then
+  [[ -n $vid && -n $pid ]] || die "remove needs VID PID"
+fi
+
+if [[ $command == sync-only && ! -f $CONF ]]; then
+  exit 0
+fi
+
+backup_compose() {
+  [[ -f $COMPOSE ]] || return 0
+  install -d -m 0755 "$BACKUP_DIR"
+  if [[ ! -f $BACKUP_DIR/docker-compose.yml.original ]]; then
+    cp -a "$COMPOSE" "$BACKUP_DIR/docker-compose.yml.original"
+  fi
+  local stamp dest
+  stamp=$(date +%Y%m%d_%H%M%S)
+  dest="$BACKUP_DIR/docker-compose.yml.bak.$stamp"
+  cp -a "$COMPOSE" "$dest"
+  mapfile -t old < <(ls -1t "$BACKUP_DIR"/docker-compose.yml.bak.* 2>/dev/null || true)
+  if ((${#old[@]} > 5)); then
+    rm -f -- "${old[@]:5}"
+  fi
+}
+
+backup_hotplug() {
+  [[ -f $HOTPLUG ]] || return 0
+  install -d -m 0755 "$BACKUP_DIR"
+  if [[ ! -f $BACKUP_DIR/omarchy-windows-usb-hotplug.original ]]; then
+    cp -a "$HOTPLUG" "$BACKUP_DIR/omarchy-windows-usb-hotplug.original"
+  fi
+}
+
+write_rules() {
+  local tmp line id mode ident desc vid pid
+  tmp=$(mktemp)
+  cat >"$tmp" <<'EOF'
+# Automatically hotplug Garmin USB devices (vendor 091e) into the Omarchy Windows VM
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{PRODUCT}=="91e/*", RUN+="/usr/bin/systemctl start --no-block omarchy-windows-usb@add-$env{BUSNUM}-$env{DEVNUM}.service"
+ACTION=="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{PRODUCT}=="91e/*", RUN+="/usr/bin/systemctl start --no-block omarchy-windows-usb@remove-$env{BUSNUM}-$env{DEVNUM}.service"
+EOF
+  if [[ -f $CONF ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      [[ $line =~ ^[[:space:]]*# ]] && continue
+      [[ -z ${line//[[:space:]]/} ]] && continue
+      IFS='|' read -r id mode ident desc <<<"$line"
+      vid=${id%%:*}
+      pid=${id##*:}
+      vid=${vid,,}
+      pid=${pid,,}
+      [[ $vid == 091e ]] && continue
+      [[ $vid =~ ^[0-9a-f]{4}$ && $pid =~ ^[0-9a-f]{4}$ ]] || continue
+      {
+        printf '\n# Managed by omarchy-win-usb: %s\n' "$desc"
+        printf 'ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="%s", ATTR{idProduct}=="%s", SYMLINK+="omarchy-win-usb-%s-%s", RUN+="/usr/bin/systemctl start --no-block omarchy-windows-usb@add-%s-%s-$env{BUSNUM}-$env{DEVNUM}.service"\n' \
+          "$vid" "$pid" "$vid" "$pid" "$vid" "$pid"
+        printf 'ACTION=="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="%s", ATTR{idProduct}=="%s", RUN+="/usr/bin/systemctl start --no-block omarchy-windows-usb@remove-%s-%s-$env{BUSNUM}-$env{DEVNUM}.service"\n' \
+          "$vid" "$pid" "$vid" "$pid"
+      } >>"$tmp"
+    done <"$CONF"
+  fi
+  install -m 0644 "$tmp" "$RULES"
+  rm -f "$tmp"
+}
+
+container_running() {
+  [[ $(docker inspect --format '{{.State.Status}}' "$CONTAINER" 2>/dev/null || true) == running ]]
+}
+
+hotplug_present() {
+  local line id mode ident desc vid pid node bus dev
+  [[ -f $CONF ]] || return 0
+  container_running || return 0
+  [[ -x $HOTPLUG ]] || return 0
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ ^[[:space:]]*# ]] && continue
+    [[ -z ${line//[[:space:]]/} ]] && continue
+    IFS='|' read -r id mode ident desc <<<"$line"
+    vid=${id%%:*}
+    pid=${id##*:}
+    vid=${vid,,}
+    pid=${pid,,}
+    [[ $vid == 091e ]] && continue
+    for node in /sys/bus/usb/devices/*; do
+      [[ -f $node/idVendor && -f $node/busnum && -f $node/devnum ]] || continue
+      [[ $(<"$node/idVendor") == "$vid" && $(<"$node/idProduct") == "$pid" ]] || continue
+      printf -v bus '%03d' "$(<"$node/busnum")"
+      printf -v dev '%03d' "$(<"$node/devnum")"
+      "$HOTPLUG" "add-${vid}-${pid}-${bus}-${dev}" || true
+    done
+  done <"$CONF"
+}
+
+backup_hotplug
+backup_compose
+
+if ! grep -q 'omarchy-win-usb' "$HOTPLUG" 2>/dev/null; then
+  echo "omarchy-win-usb-apply: $HOTPLUG is not the omarchy-win-usb build. Run install.sh before hotplug will use EHCI ids." >&2
+fi
+
+py_args=("$PY" --compose "$COMPOSE" --conf "$CONF")
+case "$command" in
+  add) py_args+=(add --vid "$vid" --pid "$pid" --mode "$mode" --id "$ident" --desc "$description") ;;
+  remove) py_args+=(remove --vid "$vid" --pid "$pid") ;;
+  sync|sync-only) py_args+=(sync) ;;
+esac
+
+if [[ ! -f $COMPOSE ]]; then
+  if [[ $command == sync-only ]]; then
+    exit 0
+  fi
+  die "Windows compose file is not installed ($COMPOSE)"
+fi
+
+status=$(python3 "${py_args[@]}")
+printf '%s\n' "$status"
+write_rules
+udevadm control --reload-rules
+
+ehci_before=$(sed -n 's/^ehci_before=//p' <<<"$status")
+ehci_after=$(sed -n 's/^ehci_after=//p' <<<"$status")
+
+if [[ $command != sync-only && $restart == yes ]]; then
+  if docker inspect "$CONTAINER" >/dev/null 2>&1; then
+    echo "Recreating $CONTAINER so the new USB boot arguments load."
+    "$HOTPLUG" prepare || true
+    docker-compose -f "$COMPOSE" up -d
+  else
+    echo "Windows VM container is not installed. The compose file is updated for the next launch."
+  fi
+elif [[ $command != sync-only ]]; then
+  if [[ ${ehci_before:-0} == 0 && ${ehci_after:-0} == 1 ]] && container_running; then
+    echo "The EHCI controller was added to the VM boot arguments. USB 1.1 and USB 2.0 devices will not enumerate until the Windows VM is restarted."
+  fi
+  hotplug_present
+elif [[ $(sed -n 's/^changed=//p' <<<"$status") == 1 ]]; then
+  echo "Windows USB config was re-applied. Restart the Windows VM to load boot-time USB changes."
+fi

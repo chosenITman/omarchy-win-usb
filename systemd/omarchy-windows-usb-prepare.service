@@ -1,0 +1,13 @@
+[Unit]
+Description=Release usblp when the Omarchy Windows VM starts
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/omarchy-windows-usb-hotplug watch
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

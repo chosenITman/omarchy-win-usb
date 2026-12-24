@@ -1,0 +1,10 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = omarchy*
+
+[Action]
+Description = Re-apply Omarchy Windows USB passthrough
+When = PostTransaction
+Exec = /usr/local/libexec/omarchy-win-usb-apply --sync-only
